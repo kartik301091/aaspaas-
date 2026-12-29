@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aas Paas - Find places near you</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#f4f6f8;color:#1c2430}
+header{background:#0b6e69;color:#fff;padding:18px}header h1{margin:0;font-size:24px}
+main{max-width:760px;margin:auto;padding:14px}
+.row{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+input,select,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #c5ced8;background:#fff}
+input{flex:1;min-width:180px}button{cursor:pointer}
+.main{background:#0b6e69;color:#fff;border-color:#0b6e69}
+.chip{border-radius:20px;font-size:14px}.chip.on{background:#0b6e69;color:#fff}
+#status{min-height:22px;margin:8px 0}
+#map{height:300px;border-radius:10px;display:none;margin-bottom:12px}
+.card{background:#fff;border-radius:10px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px #0002}
+.card h3{margin:0 0 4px;font-size:17px}.card p{margin:2px 0;font-size:14px;color:#556}
+.card a{display:inline-block;margin:8px 12px 0 0;color:#0b6e69;font-weight:600}
+footer{font-size:12px;color:#667;padding:14px;text-align:center}
+</style>
+</head>
+<body>
+<header><h1>Aas Paas</h1>Hospitals, schools, shops and more near you, anywhere in India</header>
+<main>
+<div class="row"><button class="main" id="gps">Use my location</button>
+<input id="area" placeholder="Or type area, city or pincode"><button id="setArea">Set area</button></div>
+<form class="row" id="form"><input id="q" placeholder="Search: hospital, hardware, or a shop name">
+<select id="radius" aria-label="Distance"><option value="2000">2 km</option><option value="5000" selected>5 km</option><option value="10000">10 km</option><option value="25000">25 km</option></select>
+<button class="main">Search</button></form>
+<div class="row" id="chips"></div>
+<div id="status" role="status">First set your location.</div>
+<div id="map"></div>
+<div id="list"></div>
+<div class="row"><a href="#" id="gmaps" target="_blank" rel="noopener" hidden>Missing something? Search Google Maps</a></div>
+</main>
+<footer>Data &copy; OpenStreetMap contributors. Details may be missing or old, so call before visiting. In an emergency in India, dial 112.</footer>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const CATS={
+"Hospital":['["amenity"="hospital"]','["amenity"="clinic"]'],
+"Pharmacy":['["amenity"="pharmacy"]','["shop"="chemist"]'],
+"School":['["amenity"="school"]'],
+"College":['["amenity"="college"]','["amenity"="university"]'],
+"Hardware store":['["shop"="hardware"]','["shop"="doityourself"]'],
+"Grocery":['["shop"="supermarket"]','["shop"="convenience"]','["shop"="grocery"]'],
+"Bank":['["amenity"="bank"]'],
+"ATM":['["amenity"="atm"]'],
+"Restaurant":['["amenity"="restaurant"]','["amenity"="fast_food"]'],
+"Police":['["amenity"="police"]'],
+"Petrol pump":['["amenity"="fuel"]'],
+"Post office":['["amenity"="post_office"]'],
+"Bus stop":['["highway"="bus_stop"]'],
+"Railway station":['["railway"="station"]']
+};
+const ALIAS={doctor:"Hospital",clinic:"Hospital",medical:"Pharmacy",chemist:"Pharmacy",hardware:"Hardware store",kirana:"Grocery",supermarket:"Grocery",hotel:"Restaurant",food:"Restaurant",petrol:"Petrol pump",station:"Railway station"};
+const SERVERS=["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter"];
+const $=id=>document.getElementById(id);
+let here=null,last="",map=null,layer=null,run=0;
+const say=t=>$("status").textContent=t;
+const el=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e};
+
+function category(text){
+  const t=text.trim().toLowerCase();
+  const hit=Object.keys(CATS).find(k=>[k.toLowerCase(),k.toLowerCase()+"s"].includes(t));
+  return hit||ALIAS[t]||ALIAS[t.replace(/s$/,"")]||null;
+}
+function buildQuery(text,lat,lon,r){
+  const c=category(text);
+  const safe=text.trim().replace(/[.*+?^${}()|[\]\\]/g,".").replace(/"/g,".");
+  const filters=c?CATS[c]:[`["name"~"${safe}",i]`];
+  return `[out:json][timeout:25];(${filters.map(f=>`nwr${f}(around:${r},${lat},${lon});`).join("")});out center 200;`;
+}
+function km(a,b,c,d){
+  const R=6371,x=(c-a)*Math.PI/180,y=(d-b)*Math.PI/180;
+  const h=Math.sin(x/2)**2+Math.cos(a*Math.PI/180)*Math.cos(c*Math.PI/180)*Math.sin(y/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+function setHere(lat,lon,label){
+  here={lat,lon};say("Location set: "+label+". Now choose a category or search.");
+  if(last)search(last);
+}
+$("gps").onclick=()=>{
+  if(!navigator.geolocation)return say("Location is not supported. Type your area instead.");
+  say("Finding you...");
+  navigator.geolocation.getCurrentPosition(
+    p=>setHere(p.coords.latitude,p.coords.longitude,"your current position"),
+    ()=>say("Could not get your location. Type your area or pincode instead."),
+    {enableHighAccuracy:true,timeout:15000});
+};
+async function findArea(){
+  const a=$("area").value.trim();if(!a)return say("Type an area, city or pincode.");
+  say("Looking up "+a+"...");
+  try{
+    const res=await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=in&q="+encodeURIComponent(a));
+    if(!res.ok)throw 0;
+    const d=await res.json();
+    if(!d.length)return say("Area not found. Try adding the city name.");
+    setHere(+d[0].lat,+d[0].lon,d[0].display_name);
+  }catch(e){say("Could not look up the area. Check your internet and try again.")}
+}
+$("setArea").onclick=findArea;
+$("area").onkeydown=e=>{if(e.key==="Enter")findArea()};
+
+async function ask(q){
+  for(const url of SERVERS){
+    try{
+      const res=await fetch(url,{method:"POST",body:new URLSearchParams({data:q})});
+      if(!res.ok)continue;
+      const d=await res.json();
+      if(d.remark&&!d.elements.length)continue;
+      return d.elements;
+    }catch(e){}
+  }
+  throw new Error("busy");
+}
+async function search(text){
+  if(!text.trim())return say("Type what you are looking for.");
+  last=text;
+  if(!here)return say("First set your location.");
+  const id=++run,r=+$("radius").value,origin=here;
+  say("Searching...");$("list").replaceChildren();
+  $("gmaps").href=`https://www.google.com/maps/search/${encodeURIComponent(text)}/@${origin.lat},${origin.lon},14z`;
+  $("gmaps").hidden=false;
+  let items;
+  try{items=await ask(buildQuery(text,origin.lat,origin.lon,r))}
+  catch(e){if(id===run)say("The free map server is busy or unreachable. Try again in a minute.");return}
+  if(id!==run)return;
+  const places=items.map(i=>{
+    const lat=i.lat??i.center?.lat,lon=i.lon??i.center?.lon,t=i.tags||{};
+    return {lat,lon,t,name:t.name||t["name:en"]||"Name not listed",dist:km(origin.lat,origin.lon,lat,lon)};
+  }).filter(p=>p.lat!=null).sort((a,b)=>a.dist-b.dist).slice(0,50);
+  say(places.length?`${places.length} places shown, nearest first (straight-line distance).`:"Nothing found. Try a bigger distance or another word.");
+  places.forEach(p=>$("list").append(card(p)));
+  draw(places,origin);
+}
+function card(p){
+  const c=el("div");c.className="card";
+  c.append(el("h3",p.name),el("p",p.dist.toFixed(1)+" km away"));
+  const t=p.t,addr=t["addr:full"]||[t["addr:housenumber"],t["addr:street"],t["addr:suburb"],t["addr:city"],t["addr:postcode"]].filter(Boolean).join(", ");
+  if(addr)c.append(el("p",addr));
+  if(t.opening_hours)c.append(el("p","Hours: "+t.opening_hours));
+  const phone=t.phone||t["contact:phone"]||t["contact:mobile"];
+  if(phone){const a=el("a","Call");a.href="tel:"+phone.split(";")[0].replace(/[^+\d]/g,"");c.append(a)}
+  const d=el("a","Directions");d.href=`https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lon}`;d.target="_blank";d.rel="noopener";c.append(d);
+  return c;
+}
+function draw(places,o){
+  if(!window.L)return;
+  $("map").style.display="block";
+  if(!map){map=L.map("map");L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{attribution:"&copy; OpenStreetMap"}).addTo(map);layer=L.layerGroup().addTo(map)}
+  map.invalidateSize();layer.clearLayers();
+  L.circleMarker([o.lat,o.lon],{radius:8,color:"#d33"}).bindPopup("You").addTo(layer);
+  places.forEach(p=>L.circleMarker([p.lat,p.lon],{radius:6,color:"#0b6e69"}).bindPopup(el("b",p.name)).addTo(layer));
+  map.fitBounds([[o.lat,o.lon],...places.map(p=>[p.lat,p.lon])],{maxZoom:16,padding:[20,20]});
+}
+$("form").onsubmit=e=>{e.preventDefault();mark();search($("q").value)};
+function mark(name){document.querySelectorAll(".chip").forEach(b=>b.classList.toggle("on",b.textContent===name))}
+Object.keys(CATS).forEach(k=>{const b=el("button",k);b.className="chip";b.onclick=()=>{$("q").value=k;mark(k);search(k)};$("chips").append(b)});
+</script>
+</body>
+</html>
