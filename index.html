@@ -62,14 +62,16 @@ let here=null,last="",map=null,layer=null,run=0;
 const say=t=>$("status").textContent=t;
 const el=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e};
 
+const clean=text=>text.trim().replace(/\s+(near\s*me|nearby|near by)$/i,"");
 function category(text){
-  const t=text.trim().toLowerCase();
+  let t=clean(text).toLowerCase();
+  if(/ (shop|shops|store|stores)$/.test(t)){const s=t.replace(/ (shop|shops|store|stores)$/,"");const k=category(s);if(k)return k}
   const hit=Object.keys(CATS).find(k=>[k.toLowerCase(),k.toLowerCase()+"s"].includes(t));
   return hit||ALIAS[t]||ALIAS[t.replace(/s$/,"")]||null;
 }
 function buildQuery(text,lat,lon,r){
   const c=category(text);
-  const safe=text.trim().replace(/[.*+?^${}()|[\]\\]/g,".").replace(/"/g,".");
+  const safe=clean(text).replace(/[.*+?^${}()|[\]\\]/g,".").replace(/"/g,".");
   const filters=c?CATS[c]:[`["name"~"${safe}",i]`];
   return `[out:json][timeout:25];(${filters.map(f=>`nwr${f}(around:${r},${lat},${lon});`).join("")});out center 200;`;
 }
@@ -86,7 +88,7 @@ $("gps").onclick=()=>{
   if(!navigator.geolocation)return say("Location is not supported. Type your area instead.");
   say("Finding you...");
   navigator.geolocation.getCurrentPosition(
-    p=>setHere(p.coords.latitude,p.coords.longitude,"your current position"),
+    p=>setHere(p.coords.latitude,p.coords.longitude,`your current position (accurate to about ${Math.round(p.coords.accuracy)} metres)`),
     ()=>say("Could not get your location. Type your area or pincode instead."),
     {enableHighAccuracy:true,timeout:15000});
 };
@@ -125,14 +127,21 @@ async function search(text){
   $("gmaps").href=`https://www.google.com/maps/search/${encodeURIComponent(text)}/@${origin.lat},${origin.lon},14z`;
   $("gmaps").hidden=false;
   let items;
-  try{items=await ask(buildQuery(text,origin.lat,origin.lon,r))}
+  let used=r;
+  try{
+    for(const x of [r,10000,25000].filter(x=>x>=r)){
+      if(id!==run)return;
+      used=x;items=await ask(buildQuery(text,origin.lat,origin.lon,x));
+      if(items.length)break;
+    }
+  }
   catch(e){if(id===run)say("The free map server is busy or unreachable. Try again in a minute.");return}
   if(id!==run)return;
   const places=items.map(i=>{
     const lat=i.lat??i.center?.lat,lon=i.lon??i.center?.lon,t=i.tags||{};
     return {lat,lon,t,name:t.name||t["name:en"]||"Name not listed",dist:km(origin.lat,origin.lon,lat,lon)};
   }).filter(p=>p.lat!=null).sort((a,b)=>a.dist-b.dist).slice(0,50);
-  say(places.length?`${places.length} places shown, nearest first (straight-line distance).`:"Nothing found. Try a bigger distance or another word.");
+  say(places.length?(used>r?`Nothing within ${r/1000} km, so showing up to ${used/1000} km. `:"")+`${places.length} places shown, nearest first (straight-line distance).`:"Nothing found. Try a bigger distance or another word.");
   places.forEach(p=>$("list").append(card(p)));
   draw(places,origin);
 }
